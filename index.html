@@ -35,6 +35,12 @@
                      without notice; pinned build is ~12 MB over the network). Do not go below
                      0.66: older builds reject "abc -g AND,OR". The first synthesis shows the
                      download progress in the status line (fetchProgress).
+  v1.42  2026-11-26  Synthesize also writes the netlist as Verilog (Yosys write_verilog). It shows
+                     up as a read-only tab next to the source files (design_netlist.v), follows
+                     the Gates/RTL switch, can be saved, goes into the zip, and disappears as
+                     soon as the design is edited (it no longer matches). It is never compiled
+                     by Run. New "New window" button opens the schematic in its own browser
+                     tab with the same zoom / pan / fit (as in softfpga).
 -->
 <html lang="en">
 <head>
@@ -132,6 +138,9 @@
   .ftab .x:hover{color:#fff;background:var(--bad)}
   .ftab.add{background:transparent;border:1px dashed var(--edge);color:var(--accent);font-weight:600;padding:3px 9px}
   .ftab.add:hover{border-color:var(--accent)}
+  .ftab.ro{font-style:italic}                                    /* read-only netlist tab (v1.42) */
+  .ftab.ro::before{content:"\1F512";font-style:normal;font-size:10px}
+  .pane h2 .lnk:disabled{opacity:.45;cursor:default;pointer-events:none}
   textarea{width:100%;height:100%;border:none;resize:none;outline:none;background:#fff;color:var(--ink);
     padding:12px 14px;font-family:var(--mono);font-size:13.5px;line-height:1.55;tab-size:2}
   .CodeMirror{height:100%!important;background:#fff;color:var(--ink);font-family:var(--mono);font-size:13.5px;line-height:1.55}
@@ -165,8 +174,9 @@
   #stools .seg{display:inline-flex;border:1px solid var(--edge);border-radius:6px;overflow:hidden}
   #stools .seg button{border:none;background:#fff;color:var(--ink-dim);font-family:var(--mono);font-size:11px;padding:4px 12px;cursor:pointer}
   #stools .seg button.on{background:var(--accent);color:#fff}
-  #stools #synRun{border:1px solid var(--edge);background:#fff;color:var(--ink-dim);font-family:var(--mono);font-size:11px;border-radius:6px;padding:4px 12px;cursor:pointer}
-  #stools #synRun:hover{border-color:var(--accent);color:var(--accent)}
+  #stools #synRun,#stools #synWin{border:1px solid var(--edge);background:#fff;color:var(--ink-dim);font-family:var(--mono);font-size:11px;border-radius:6px;padding:4px 12px;cursor:pointer}
+  #stools #synRun:hover,#stools #synWin:hover{border-color:var(--accent);color:var(--accent)}
+  #stools #synWin:disabled{opacity:.45;cursor:default;pointer-events:none}
   #synarea{flex:1;min-height:0;overflow:hidden;padding:0;background:#fff;position:relative;cursor:grab}
   #synarea svg{display:block;user-select:none}
   #synarea .empty{padding:12px}
@@ -202,7 +212,7 @@
 <body>
 
 <header>
-  <div class="brand"><b>Veri<span>Sim</span></b><span class="ver" title="2026-11-11">v1.41</span><small>Verilog in your browser &middot; Icarus &rarr; WASM</small></div>
+  <div class="brand"><b>Veri<span>Sim</span></b><span class="ver" title="2026-11-26">v1.42</span><small>Verilog in your browser &middot; Icarus &rarr; WASM</small></div>
   <div class="spacer"></div>
   <select id="examples" title="Load an example or start blank">
     <option value="" selected>Examples&hellip;</option>
@@ -256,6 +266,7 @@
     <div id="stools">
       <span class="seg"><button id="synGates" class="on">Gates</button><button id="synRTL">RTL</button></span>
       <button id="synRun">Synthesize</button>
+      <button id="synWin" title="Open this drawing in a new browser tab" disabled>&#8599; New window</button>
       <span class="hint">scroll = zoom &middot; drag = pan &middot; dbl-click = fit</span>
       <span class="hint" id="synstat"></span>
     </div>
@@ -288,33 +299,56 @@ const DEFAULT_NAMES=['testbench.v','design.v'];       // tab 0 = testbench role,
 const isRole=i=>i<2;
 let files=[{name:'testbench.v',src:BLANK_TB},{name:'design.v',src:BLANK_DESIGN}];
 let active=0;
+let netV='', netName='', netView=false;               // synthesized netlist: read-only tab, not part of files[] (v1.42)
 const isVerilogName=n=>/\.(v|sv|vh|svh|verilog)$/i.test(n);
 (function(){
   $('#src').value=files[0].src;
   if(window.CodeMirror){
     const o={lineNumbers:true,mode:'verilog',tabSize:2,indentUnit:2};
     ED=CodeMirror.fromTextArea($('#src'),o);
-  }
+    ED.on('change',(cm,ch)=>{ if(ch.origin!=='setValue') designEdited(); });
+  } else $('#src').addEventListener('input',designEdited);
   renderTabs();
 })();
 const edGet=()=>ED?ED.getValue():$('#src').value;
 const edSet=t=>{ if(ED) ED.setValue(t); else $('#src').value=t; };
-const syncActive=()=>{ files[active].src=edGet(); };          // editor -> model
+const syncActive=()=>{ if(!netView) files[active].src=edGet(); };   // editor -> model (the netlist tab is not a file)
+const edReadOnly=ro=>{ if(ED) ED.setOption('readOnly',ro); else $('#src').readOnly=ro; };
+/* netlist tab (v1.42): filled by Synthesize, read-only, gone when the design changes */
+function designEdited(){ if(!netView && active!==0 && netV) setNetlist(''); }   // design.v or an `include'd tab was typed in
+function leaveNet(){                                  // back from the netlist tab to files[active]
+  if(!netView) return; netView=false; edReadOnly(false);
+  if(ED) ED.setOption('mode', isVerilogName(files[active].name)?'verilog':null);
+  edSet(files[active].src); if(ED) ED.refresh();
+}
+function showNetlist(){
+  if(!netV || netView) return; syncActive(); netView=true;
+  if(ED) ED.setOption('mode','verilog'); edSet(netV); edReadOnly(true); if(ED) ED.refresh(); renderTabs();
+}
+function setNetlist(text,name){
+  netV=text||''; if(name) netName=name;
+  if(netView){ if(netV) edSet(netV); else leaveNet(); }
+  renderTabs();
+}
 function renderTabs(){
   const box=$('#tabs'); box.innerHTML='';
   files.forEach((f,i)=>{
-    const t=document.createElement('span'); t.className='ftab'+(i===active?' active':''); t.textContent=f.name;
+    const t=document.createElement('span'); t.className='ftab'+(i===active&&!netView?' active':''); t.textContent=f.name;
     t.title=(i===0?'testbench':i===1?'design':'extra file (`include / $readmemb)')+' \u2014 double-click to rename';
     t.onclick=()=>switchTo(i); t.ondblclick=e=>{ e.preventDefault(); renameFile(i); };
     if(!isRole(i)){ const x=document.createElement('span'); x.className='x'; x.textContent='\u00d7'; x.title='close '+f.name;
       x.onclick=e=>{ e.stopPropagation(); closeFile(i); }; t.appendChild(x); }
     box.appendChild(t);
   });
+  if(netV){ const t=document.createElement('span'); t.className='ftab ro'+(netView?' active':''); t.textContent=netName;
+    t.title='The netlist Synthesize made from '+files[1].name+', as Verilog \u2014 read-only, not compiled by Run';
+    t.onclick=showNetlist; box.appendChild(t); }
+  for(const id of ['#fClear','#fOpen']){ const b=$(id); if(b) b.disabled=netView; }
   const add=document.createElement('span'); add.className='ftab add'; add.textContent='+'; add.title='Add a file (e.g. testvectors.txt or halfadder.v for `include)';
   add.onclick=addFile; box.appendChild(add);
 }
 function switchTo(i){
-  if(i===active){ return; } syncActive(); active=i;
+  if(i===active && !netView){ return; } syncActive(); if(netView){ netView=false; edReadOnly(false); } active=i;
   if(ED) ED.setOption('mode', isVerilogName(files[i].name)?'verilog':null);
   edSet(files[i].src); if(ED) ED.refresh(); renderTabs();
 }
@@ -329,20 +363,21 @@ function addFile(name,src){
 function renameFile(i){                               // v1.34
   const n=cleanName(prompt('Rename '+files[i].name+' to:', files[i].name)); if(!n || n===files[i].name) return;
   if(files.some((f,k)=>k!==i && f.name===n)){ alert('A tab named '+n+' already exists.'); return; }
-  files[i].name=n; if(i===active && ED) ED.setOption('mode', isVerilogName(n)?'verilog':null); renderTabs();
+  files[i].name=n; if(i===active && !netView && ED) ED.setOption('mode', isVerilogName(n)?'verilog':null); renderTabs();
 }
 function closeFile(i){
   if(isRole(i)) return;
+  leaveNet();
   if(files[i].src.trim()!=='' && !confirm(files[i].name+' will be closed — its contents will be lost. Continue?')) return;
-  files.splice(i,1); if(active>=i && active>0) active--; if(active>=files.length) active=files.length-1;
+  files.splice(i,1); if(netV) setNetlist(''); if(active>=i && active>0) active--; if(active>=files.length) active=files.length-1;
   if(ED) ED.setOption('mode', isVerilogName(files[active].name)?'verilog':null);
   edSet(files[active].src); renderTabs();
 }
-const closeExtras=()=>{ syncActive(); files=files.slice(0,2); if(active>=files.length) active=0;
+const closeExtras=()=>{ leaveNet(); syncActive(); files=files.slice(0,2); if(active>=files.length) active=0;
   if(ED) ED.setOption('mode', isVerilogName(files[active].name)?'verilog':null); edSet(files[active].src); renderTabs(); };
 const resetNames=()=>{ files[0].name=DEFAULT_NAMES[0]; files[1].name=DEFAULT_NAMES[1]; renderTabs(); };
 const roleGet=i=>{ syncActive(); return files[i].src; };
-const roleSet=(i,t)=>{ syncActive(); files[i].src=t; if(active===i) edSet(t); };
+const roleSet=(i,t)=>{ syncActive(); files[i].src=t; if(active===i && !netView) edSet(t); if(i===1 && netV) setNetlist(''); };
 const extraFiles=()=>{ syncActive(); return files.slice(2).map(f=>({name:f.name, src:f.src.endsWith('\n')?f.src:f.src+'\n'})); };
 const getTB=()=>roleGet(0);
 const getDesign=()=>roleGet(1);
@@ -366,8 +401,8 @@ function saveText(name,text){                        // download editor contents
   const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([text],{type:'text/plain'}));
   a.download=name; a.click(); URL.revokeObjectURL(a.href);
 }
-$('#fOpen').onclick=()=>openInto(t=>{ edSet(t); syncActive(); });
-$('#fSave').onclick=()=>{ syncActive(); saveText(files[active].name, files[active].src); };
+$('#fOpen').onclick=()=>{ if(netView) return; openInto(t=>{ edSet(t); syncActive(); designEdited(); }); };
+$('#fSave').onclick=()=>{ if(netView){ saveText(netName, netV); return; } syncActive(); saveText(files[active].name, files[active].src); };
 
 /* ---------- equivalent command line (v1.35): what a student would type with a local Icarus install ---------- */
 function cmdLines(){
@@ -399,6 +434,7 @@ $('#fZip').onclick=()=>{
   const entries=files.map(f=>({name:f.name, text:f.src.endsWith('\n')?f.src:f.src+'\n'}));
   entries.push({name:'run.sh',  text:'#!/bin/sh\n# generated by VeriSim — needs Icarus Verilog (iverilog, vvp); view the waveform with: gtkwave dump.vcd\n'+c1+' && '+c2+'\n'});
   entries.push({name:'run.bat', text:'@echo off\r\nrem generated by VeriSim - needs Icarus Verilog (iverilog, vvp) on PATH; view the waveform with: gtkwave dump.vcd\r\n'+c1+'\r\nif %errorlevel% neq 0 exit /b %errorlevel%\r\n'+c2+'\r\npause\r\n'});
+  if(netV && !files.some(f=>f.name===netName)) entries.push({name:netName, text:netV});   // synthesized netlist, if it still matches the design (v1.42)
   if(lastVCD) entries.push({name:'dump.vcd', text:lastVCD});   // waveform of the last run, for GTKWave (v1.36)
   const base=designName().replace(/\.[^.]*$/,'')||'verisim';
   const a=document.createElement('a'); a.href=URL.createObjectURL(makeZip(entries)); a.download=base+'_project.zip'; a.click(); URL.revokeObjectURL(a.href);
@@ -409,7 +445,8 @@ function clearPane(get,set,blank){                   // OK -> clear this pane on
   if(confirm(files[active].name+' will be cleared — its contents will be lost. Continue?')) set(blank);
 }
 $('#fClear').onclick=()=>{
-  clearPane(edGet, t=>{ edSet(t); syncActive(); }, active===0?BLANK_TB:active===1?BLANK_DESIGN:''); };
+  if(netView) return;
+  clearPane(edGet, t=>{ edSet(t); syncActive(); }, active===0?BLANK_TB:active===1?BLANK_DESIGN:''); designEdited(); };
 
 /* ---------- example library: half adder in three modeling styles, two sequential circuits, one multi-file (`include) project ---------- */
 const HA_TB = title => `\`timescale 1ns/1ps
@@ -688,16 +725,22 @@ $('#dlvcd').onclick=()=>{ if(!lastVCD)return; const a=document.createElement('a'
   a.href=URL.createObjectURL(new Blob([lastVCD],{type:'text/plain'})); a.download='dump.vcd'; a.click(); URL.revokeObjectURL(a.href); };
 
 /* ============ synthesis (Yosys via YoWASP) + schematic (netlistsvg) ============ */
-let yosysRun=null, synMode='gates', synActivated=false, synBusy=false, synSrc='', synCache={gates:null,rtl:null};
+let yosysRun=null, synMode='gates', synActivated=false, synBusy=false, synSrc='', synCache={gates:null,rtl:null};   // cache entry: {json, v}
+let synShown=null;                                    // {svg, stat, mode}: the drawing on screen, for "New window" (v1.42)
 // Pinned on purpose: the unpinned "latest" build is 79 MB and changes without notice.
 // Do not go below 0.66: older builds reject "abc -g AND,OR".
 const YOSYS_VERSION = '0.66.1164';
 const SYN_SCRIPT={                                    // verified with YoWASP Yosys 0.66.1164
-  gates:'synth -auto-top -flatten; delete t:$scopeinfo; abc -g AND,OR; opt_clean; write_json out.json',  // AND/OR/NOT only (SOP — truth-table/K-map style)
-  rtl:  'prep -auto-top; write_json out.json'                                       // word-level blocks, hierarchy kept
+  gates:'synth -auto-top -flatten; delete t:$scopeinfo; abc -g AND,OR; opt_clean; write_json out.json; opt_clean -purge; write_verilog -noattr netlist.v',  // AND/OR/NOT only (SOP — truth-table/K-map style)
+  rtl:  'prep -auto-top; write_json out.json; write_verilog -noattr netlist.v'                                       // word-level blocks, hierarchy kept
 };
 const synInfo = t => { $('#synstat').textContent = t; };
-const synEmpty = h => { $('#synarea').innerHTML = '<div class="empty">'+h+'</div>'; };
+const synEmpty = h => { $('#synarea').innerHTML = '<div class="empty">'+h+'</div>'; synSVG=null; synShown=null; $('#synWin').disabled=true; };
+function synNetlistText(v, mode){                     // header line + what Yosys wrote
+  return '// '+designName()+' after synthesis ('+(mode==='gates'?'Gates: AND/OR/NOT + flip-flops':'RTL: word-level operators')+') \u2014 written by Yosys, read-only\n'+v;
+}
+const synNetName = () => (designName().replace(/\.[^.]*$/,'')||'design')+'_netlist.v';
+const synShowNetlist = (c, mode) => setNetlist(c.v ? synNetlistText(c.v, mode) : '', synNetName());
 function synBytesToStr(x){ if(typeof x==='string') return x;
   try{ return new TextDecoder().decode(x instanceof Uint8Array ? x : new Uint8Array(x)); }
   catch(_){ try{ return new TextDecoder().decode(Uint8Array.from(Object.values(x))); }catch(__){ return String(x); } } }
@@ -716,7 +759,7 @@ async function synthesize(mode){
   const gen=$('#gen').value;
   const key=gen+'\u0000'+src;                                                // generation affects parsing
   if(key!==synSrc){ synCache={gates:null,rtl:null}; synSrc=key; }            // editor/gen changed → stale cache
-  if(synCache[mode]){ renderNetlist(synCache[mode], mode); return; }          // cache hit
+  if(synCache[mode]){ synShowNetlist(synCache[mode], mode); renderNetlist(synCache[mode].json, mode); return; }   // cache hit
   synBusy=true; $('#synRun').disabled=true;
   let logBuf='';
   try{
@@ -735,11 +778,13 @@ async function synthesize(mode){
     const raw = out && out['out.json'];
     if(!raw) throw new Error('no netlist produced');
     const netlist = JSON.parse(synBytesToStr(raw));
-    synCache[mode]=netlist;
+    synCache[mode]={ json:netlist, v: out['netlist.v'] ? synBytesToStr(out['netlist.v']) : '' };
+    synShowNetlist(synCache[mode], mode);                                     // read-only netlist tab (v1.42)
     renderNetlist(netlist, mode);
   }catch(e){
     const errLines = logBuf.split('\n').filter(l=>/error/i.test(l)).slice(0,8).join('\n').trim();
     const msg = errLines || (e&&e.message) || String(e);   // prefer Yosys's own error lines
+    setNetlist('');
     synEmpty('<b>Synthesis error</b><br><pre style="white-space:pre-wrap;margin:6px 0;font-size:11px">'+escapeHtml(msg)+'</pre>'
       +'<span class="dim">Only '+designName()+' is synthesized (not the testbench). Non-synthesizable constructs (#delays, $display, initial) can\'t be synthesized.</span>');
     synInfo('');
@@ -760,12 +805,38 @@ async function renderNetlist(netlist, mode){
     const svg = await netlistsvg.render(netlistsvg.digitalSkin, structuredClone(netlist));   // v1.38: netlistsvg mutates its input (constant bits → net numbers); render a copy so the cached JSON stays intact
     $('#synarea').innerHTML = svg;
     const el=$('#synarea').querySelector('svg'); if(el) synAttach(el);
-    synInfo((mode==='gates'?'Gates':'RTL')+(summary?'  ·  '+summary:'')+(latch?'   ⚠ latch inferred — check for missing else/default':''));
+    const stat=(mode==='gates'?'Gates':'RTL')+(summary?'  ·  '+summary:'')+(latch?'   ⚠ latch inferred — check for missing else/default':'');
+    synInfo(stat);
+    synShown={svg, stat, mode}; $('#synWin').disabled=false;
   }catch(e){ synEmpty('Render error: '+escapeHtml(e&&e.message||String(e))); }
 }
 function setSynMode(m){ synMode=m; $('#synGates').classList.toggle('on',m==='gates'); $('#synRTL').classList.toggle('on',m==='rtl'); if(synActivated) synthesize(m); }
 $('#synRun').onclick=()=>{ synSrc=''; synthesize(synMode); };               // force fresh synth
 $('#synGates').onclick=()=>setSynMode('gates');
+// The schematic in its own browser tab (v1.42): a standalone page with the drawing and the
+// same zoom / pan / fit. It can be saved or printed from there.
+$('#synWin').onclick=()=>{
+  if(!synShown) return;
+  const title=designName()+' \u2014 '+(synShown.mode==='gates'?'Gates':'RTL')+' \u2014 VeriSim';
+  const page=`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
+<style>html,body{margin:0;height:100%;background:#fff;font-family:system-ui,sans-serif}
+#bar{position:fixed;left:0;right:0;top:0;height:18px;line-height:18px;padding:6px 12px;font-size:12px;color:#555;background:#f3f4f6;border-bottom:1px solid #d5d8de;z-index:2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#bar b{color:#111}#area{position:absolute;inset:31px 0 0 0;overflow:hidden;cursor:grab}#area.d{cursor:grabbing}svg{display:block;transform-origin:0 0;user-select:none}</style></head>
+<body><div id="bar"><b>${escapeHtml(title)}</b> &nbsp;&middot;&nbsp; ${escapeHtml(synShown.stat)} &nbsp;&middot;&nbsp; scroll = zoom &middot; drag = pan &middot; double-click = fit</div>
+<div id="area">${synShown.svg}</div>
+<scr${''}ipt>(function(){var a=document.getElementById('area'),s=a.querySelector('svg'),z=1,x=0,y=0,d=null;
+function ap(){s.style.transform='translate('+x+'px,'+y+'px) scale('+z+')';}
+function fit(){var w=parseFloat(s.getAttribute('width'))||a.clientWidth,h=parseFloat(s.getAttribute('height'))||a.clientHeight;
+z=Math.min((a.clientWidth-40)/w,(a.clientHeight-40)/h,4)||1;x=Math.max(20,(a.clientWidth-w*z)/2);y=20;ap();}
+a.addEventListener('wheel',function(e){e.preventDefault();var r=a.getBoundingClientRect(),mx=e.clientX-r.left,my=e.clientY-r.top,f=e.deltaY<0?1.1:1/1.1;x=mx-(mx-x)*f;y=my-(my-y)*f;z*=f;ap();},{passive:false});
+a.addEventListener('mousedown',function(e){d={x:e.clientX-x,y:e.clientY-y};a.className='d';e.preventDefault();});
+window.addEventListener('mousemove',function(e){if(d){x=e.clientX-d.x;y=e.clientY-d.y;ap();}});
+window.addEventListener('mouseup',function(){d=null;a.className='';});
+a.addEventListener('dblclick',fit);window.addEventListener('resize',fit);fit();})();</scr${''}ipt></body></html>`;
+  const url=URL.createObjectURL(new Blob([page],{type:'text/html'}));
+  if(!window.open(url,'_blank')) synInfo('The browser blocked the new tab \u2014 allow pop-ups for this page and try again.');
+  setTimeout(()=>URL.revokeObjectURL(url),60000);
+};
 $('#synRTL').onclick=()=>setSynMode('rtl');
 
 /* pan + zoom on the schematic (CSS transform) */
